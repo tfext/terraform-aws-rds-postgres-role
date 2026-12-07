@@ -85,6 +85,7 @@ Inputs
 | `aws`          | `object`       | `{}`    | `{ profile, role_arn }`, both optional: the credentials for the script's AWS CLI calls, a profile and then a role assumed from it   |
 | `read`         | `list(string)` | `[]`    | Tables the role reads. `["*"]` means every table, now and later                                                                       |
 | `write`        | `list(string)` | `[]`    | Tables the role reads and writes, with the sequences they own. `["*"]` means every table and sequence, now and later                  |
+| `truncate`     | `bool`         | `false` | Also grant `TRUNCATE` on the tables in `write`, so emptying them is one statement. Only allowed with `write`                         |
 | `schema_owner` | `bool`         | `false` | Make this the role that owns the schema: `CREATE` on schema `public`, and no table grants                                            |
 | `owned_by`     | `string`       | `null`  | The schema role that owns the tables in `read` and `write`. The grants are made signed in as it, with IAM. Required when either is set |
 | `extensions`   | `list(string)` | `[]`    | Extensions created by the root user before anything else. Only allowed with `schema_owner`                                           |
@@ -118,7 +119,7 @@ On create:
    | List                  | Grants                                                                                              |
    |-----------------------|-----------------------------------------------------------------------------------------------------|
    | named table in `read`  | `SELECT`                                                                                            |
-   | named table in `write` | `SELECT, INSERT, UPDATE, DELETE`, and `USAGE, SELECT` on the sequences the table owns               |
+   | named table in `write` | `SELECT, INSERT, UPDATE, DELETE` (and `TRUNCATE` with `truncate`), and `USAGE, SELECT` on the sequences the table owns |
    | `read = ["*"]`         | `SELECT` on all tables, and the same as a default privilege for new tables of `owned_by`            |
    | `write = ["*"]`        | The write grants on all tables and sequences, and the same as default privileges for `owned_by`     |
 

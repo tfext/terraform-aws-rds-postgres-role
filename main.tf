@@ -9,6 +9,7 @@ locals {
     database     = var.database
     read         = var.read
     write        = var.write
+    truncate     = var.truncate
     schema_owner = var.schema_owner
     owned_by     = var.owned_by
     extensions   = var.extensions

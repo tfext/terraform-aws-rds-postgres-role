@@ -333,10 +333,12 @@ class Database:
         ]
 
     @staticmethod
-    def grant_tables(db, name, read, write, owned_by):
-        """Statements replacing the role's privileges on owned_by's tables with its lists. Run as owned_by."""
+    def grant_tables(db, name, read, write, owned_by, truncate=False):
+        """Statements replacing the role's privileges on owned_by's tables with its lists, with TRUNCATE
+        on the tables it writes when truncate is set. Run as owned_by."""
         role = Database.qi(name)
         schema = Database.qi(SCHEMA)
+        writes = "SELECT, INSERT, UPDATE, DELETE" + (", TRUNCATE" if truncate else "")
 
         named_write = [t for t in write if t != "*"]
         named_read = [t for t in read if t != "*" and t not in named_write]
@@ -346,10 +348,10 @@ class Database:
         if "*" in write:
             owner = Database.qi(owned_by)
             statements += [
-                f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role};",
+                f"GRANT {writes} ON ALL TABLES IN SCHEMA {schema} TO {role};",
                 f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {schema} TO {role};",
                 f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA {schema}"
-                f" GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role};",
+                f" GRANT {writes} ON TABLES TO {role};",
                 f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA {schema}"
                 f" GRANT USAGE, SELECT ON SEQUENCES TO {role};",
             ]
@@ -366,7 +368,7 @@ class Database:
 
         for table in named_write:
             t = f"{schema}.{Database.qi(table)}"
-            statements.append(f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {t} TO {role};")
+            statements.append(f"GRANT {writes} ON TABLE {t} TO {role};")
             for seq in Database.sequences_for_table(db, table):
                 statements.append(f"GRANT USAGE, SELECT ON SEQUENCE {schema}.{Database.qi(seq)} TO {role};")
 
@@ -420,7 +422,8 @@ class Actions:
             if read or write:
                 owner = connections.signed_in_as(owned_by)
                 # A role created by this run has no privileges yet, so the revokes find nothing to remove
-                Database.exec(owner, Database.grant_tables(owner, name, read, write, owned_by))
+                Database.exec(owner, Database.grant_tables(owner, name, read, write, owned_by,
+                                                           config.get("truncate", False)))
 
         Console.info(f"Created role '{name}'.")
 

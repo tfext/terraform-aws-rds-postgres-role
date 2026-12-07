@@ -64,6 +64,18 @@ variable "write" {
   }
 }
 
+variable "truncate" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "Also grant TRUNCATE on the tables in write, so emptying them is one statement"
+
+  validation {
+    condition     = !var.truncate || length(var.write) > 0
+    error_message = "truncate is for a role that writes tables."
+  }
+}
+
 variable "schema_owner" {
   type        = bool
   default     = false
