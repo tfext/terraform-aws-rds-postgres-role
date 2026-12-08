@@ -86,6 +86,7 @@ Inputs
 | `read`         | `list(string)` | `[]`    | Tables the role reads. `["*"]` means every table, now and later                                                                       |
 | `write`        | `list(string)` | `[]`    | Tables the role reads and writes, with the sequences they own. `["*"]` means every table and sequence, now and later                  |
 | `truncate`     | `bool`         | `false` | Also grant `TRUNCATE` on the tables in `write`, so emptying them is one statement. Only allowed with `write`                         |
+| `track_tables` | `bool`         | `false` | Re-run the grants when a named table in `read` or `write` is dropped and recreated, or created. Every plan reads the tables from the database (see below) |
 | `schema_owner` | `bool`         | `false` | Make this the role that owns the schema: `CREATE` on schema `public`, and no table grants                                            |
 | `owned_by`     | `string`       | `null`  | The schema role that owns the tables in `read` and `write`. The grants are made signed in as it, with IAM. Required when either is set |
 | `extensions`   | `list(string)` | `[]`    | Extensions created by the root user before anything else. Only allowed with `schema_owner`                                           |
@@ -132,6 +133,18 @@ step is idempotent, so a run that fails between them is completed by the next.
 Changing the role's grants or extensions re-runs these steps without dropping
 the role. Changing `tunnel` or `aws` doesn't re-run them. Only a change of
 `name` or database replaces it.
+
+Grants belong to tables, so dropping and recreating a table drops the role's
+grants on it, while nothing in Terraform changes. With `track_tables`, every
+plan runs the script read-only (through the `tunnel`, if there is one) to hash
+the oids of the role's named tables, and a change of the hash re-runs the
+grants. A recreated table gets a new oid, so rebuilding the schema shows up in
+the next plan as the grants being replaced. Only the role's own named tables
+count: other tables, and the grants themselves, don't change the hash. A named
+table that doesn't exist yet is left out, so creating it re-runs the grants
+too. The plan needs the database reachable, and the external provider
+(`hashicorp/external`). `"*"` lists need no tracking: their default privileges
+cover new tables.
 
 On destroy, the role's privileges on `owned_by`'s tables (including default
 privileges) are revoked as `owned_by`, then root revokes the rest and drops the

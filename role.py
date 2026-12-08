@@ -2,6 +2,7 @@
 """Manage an RDS PostgreSQL role and its table/sequence privileges."""
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -288,6 +289,21 @@ class Database:
         return [t for t in tables if t not in existing]
 
     @staticmethod
+    def table_oids(db, tables):
+        """name:oid of each of the tables that exists, by name. A table that's dropped and recreated
+        gets a new oid, and loses the privileges granted on it."""
+        if not tables:
+            return []
+        names = ", ".join(Database.ql(t) for t in tables)
+        return Database.list(db, (
+            f"SELECT c.relname || ':' || c.oid FROM pg_class c"
+            f" JOIN pg_namespace n ON c.relnamespace = n.oid"
+            f" WHERE n.nspname = {Database.ql(SCHEMA)} AND c.relname IN ({names})"
+            f" AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+            f" ORDER BY c.relname;"
+        ))
+
+    @staticmethod
     def sequences_for_table(db, table):
         sql = (
             f"SELECT s.relname FROM pg_class s"
@@ -428,6 +444,14 @@ class Actions:
         Console.info(f"Created role '{name}'.")
 
     @staticmethod
+    def fingerprint(config, connections):
+        """A hash of the role's named tables' oids, which changes when one of them is dropped and
+        recreated, or created. Read-only."""
+        tables = sorted({t for t in config.get("read", []) + config.get("write", []) if t != "*"})
+        oids = Database.table_oids(connections.root, tables)
+        return hashlib.sha256("\n".join(oids).encode()).hexdigest()
+
+    @staticmethod
     def destroy(config, connections):
         name = config["name"]
         root = connections.root
@@ -451,14 +475,17 @@ class Actions:
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("create", "destroy"):
-        Console.error("Usage: role.py <create|destroy>")
+    if len(sys.argv) != 2 or sys.argv[1] not in ("create", "destroy", "fingerprint"):
+        Console.error("Usage: role.py <create|destroy|fingerprint>")
 
     action = sys.argv[1]
 
     try:
         config = json.load(sys.stdin)
-    except json.JSONDecodeError as e:
+        # Terraform's external data source passes its query as an object of strings
+        if action == "fingerprint":
+            config = json.loads(config["config"])
+    except (json.JSONDecodeError, KeyError) as e:
         Console.error(f"Invalid JSON on stdin: {e}")
 
     for key in ("name", "region", "database"):
@@ -473,6 +500,8 @@ def main():
             Actions.create(config, connections)
         elif action == "destroy":
             Actions.destroy(config, connections)
+        elif action == "fingerprint":
+            print(json.dumps({"tables": Actions.fingerprint(config, connections)}))
 
 
 if __name__ == "__main__":

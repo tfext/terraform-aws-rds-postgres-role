@@ -76,6 +76,13 @@ variable "truncate" {
   }
 }
 
+variable "track_tables" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "Re-run the grants when one of the named tables in read or write is dropped and recreated, which drops its grants, or is created. Every plan reads the tables' oids from the database, so it needs the database reachable"
+}
+
 variable "schema_owner" {
   type        = bool
   default     = false

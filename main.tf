@@ -44,10 +44,23 @@ resource "terraform_data" "role" {
   }
 }
 
+# With track_tables, a hash of the role's named tables' oids, read on every plan.
+# Dropping and recreating one of those tables drops its grants and changes its
+# oid, so the hash changes and the grants re-run
+data "external" "tables" {
+  count   = var.track_tables ? 1 : 0
+  program = ["python3", local.script_path, "fingerprint"]
+  query   = { config = jsonencode(local.config) }
+}
+
 # Creates the role if needed and applies its extensions and grants. Re-runs
-# whenever the role's definition changes; every step is idempotent.
+# whenever the role's definition changes, or with track_tables, its tables;
+# every step is idempotent.
 resource "terraform_data" "grants" {
-  triggers_replace = { role = jsonencode(local.role) }
+  triggers_replace = merge(
+    { role = jsonencode(local.role) },
+    { for tables in data.external.tables : "tables" => tables.result.tables },
+  )
 
   provisioner "local-exec" {
     command     = "printf '%s' \"$INPUT\" | python3 '${local.script_path}' create"
