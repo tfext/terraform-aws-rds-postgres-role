@@ -2,7 +2,7 @@ data "aws_region" "current" {}
 data "aws_caller_identity" "current" {}
 
 locals {
-  # What the role is. A change here re-runs the grants. schema and password_secret_arn are added
+  # What the role is. A change here re-runs the grants. schema, create_schemas and password_secret_arn are added
   # only when set, so a role that leaves them at their defaults keeps its trigger
   role = merge(
     {
@@ -18,6 +18,7 @@ locals {
       iam          = var.iam
     },
     var.schema == "public" ? {} : { schema = var.schema },
+    var.create_schemas ? { create_schemas = true } : {},
     # The secret, not its value: rotating the password means replacing terraform_data.grants
     var.password_secret_arn == null ? {} : { password_secret_arn = var.password_secret_arn },
   )

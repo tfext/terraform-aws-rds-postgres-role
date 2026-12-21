@@ -528,6 +528,11 @@ class Actions:
 
         if config.get("schema_owner", False):
             statements.append(f"GRANT CREATE, USAGE ON SCHEMA {Database.qi(PUBLIC)} TO {role};")
+            database = Database.qi(config["database"]["name"])
+            if config.get("create_schemas", False):
+                statements.append(f"GRANT CREATE ON DATABASE {database} TO {role};")
+            else:
+                statements.append(f"REVOKE CREATE ON DATABASE {database} FROM {role};")
             # Root must not be a member: RDS would make it sign in with IAM only
             if Database.is_member(root, "CURRENT_USER", name):
                 statements.append(f"REVOKE {role} FROM CURRENT_USER;")

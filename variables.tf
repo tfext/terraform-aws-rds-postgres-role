@@ -83,6 +83,18 @@ variable "track_tables" {
   description = "Re-run the grants when one of the named tables in read or write is dropped and recreated, which drops its grants, or is created. Every plan reads the tables' oids from the database, so it needs the database reachable"
 }
 
+variable "create_schemas" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "Also let the schema_owner role create schemas (CREATE on the database), so migrations can add one"
+
+  validation {
+    condition     = !var.create_schemas || var.schema_owner
+    error_message = "create_schemas is only allowed with schema_owner = true."
+  }
+}
+
 variable "schema_owner" {
   type        = bool
   default     = false

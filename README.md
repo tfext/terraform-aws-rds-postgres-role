@@ -88,6 +88,7 @@ Inputs
 | `truncate`     | `bool`         | `false` | Also grant `TRUNCATE` on the tables in `write`, so emptying them is one statement. Only allowed with `write`                         |
 | `track_tables` | `bool`         | `false` | Re-run the grants when a named table in `read` or `write` is dropped and recreated, or created. Every plan reads the tables from the database (see below) |
 | `schema_owner` | `bool`         | `false` | Make this the role that owns the schema: `CREATE` on schema `public`, and no table grants                                            |
+| `create_schemas` | `bool`       | `false` | Also grant the `schema_owner` role `CREATE` on the database, so its migrations can create schemas. Only allowed with `schema_owner` |
 | `owned_by`     | `string`       | `null`  | The schema role that owns the tables in `read` and `write`. The grants are made signed in as it, with IAM. Required when either is set |
 | `extensions`   | `list(string)` | `[]`    | Extensions created by the root user before anything else. Only allowed with `schema_owner`                                           |
 | `schema`       | `string`       | `"public"` | The schema whose tables `read` and `write` name, and that `"*"` means. For a schema other than `public`, the role also gets `USAGE` on it, granted by `owned_by` |
