@@ -118,6 +118,29 @@ variable "extensions" {
   }
 }
 
+variable "schema" {
+  type        = string
+  default     = "public"
+  nullable    = false
+  description = "The schema whose tables read and write name, and that \"*\" means. For a schema other than public, the role also gets USAGE on it, granted by owned_by"
+
+  validation {
+    condition     = var.schema == "public" || !var.schema_owner
+    error_message = "A schema_owner role owns schema public."
+  }
+}
+
+variable "password_secret_arn" {
+  type        = string
+  default     = null
+  description = "A Secrets Manager secret for the role's password, as JSON {\"username\", \"password\"}, for a client that can't sign in with IAM. The script reads it at run time, or generates a password and stores it when the secret has no value yet, and sets the role's password, so it never enters the state. Only with iam = false"
+
+  validation {
+    condition     = var.password_secret_arn == null || !var.iam
+    error_message = "password_secret_arn is for a role that doesn't sign in with IAM (iam = false)."
+  }
+}
+
 variable "iam" {
   type        = bool
   default     = true

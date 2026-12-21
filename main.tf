@@ -2,19 +2,25 @@ data "aws_region" "current" {}
 data "aws_caller_identity" "current" {}
 
 locals {
-  # What the role is. A change here re-runs the grants
-  role = {
-    name         = var.name
-    region       = data.aws_region.current.region
-    database     = var.database
-    read         = var.read
-    write        = var.write
-    truncate     = var.truncate
-    schema_owner = var.schema_owner
-    owned_by     = var.owned_by
-    extensions   = var.extensions
-    iam          = var.iam
-  }
+  # What the role is. A change here re-runs the grants. schema and password_secret_arn are added
+  # only when set, so a role that leaves them at their defaults keeps its trigger
+  role = merge(
+    {
+      name         = var.name
+      region       = data.aws_region.current.region
+      database     = var.database
+      read         = var.read
+      write        = var.write
+      truncate     = var.truncate
+      schema_owner = var.schema_owner
+      owned_by     = var.owned_by
+      extensions   = var.extensions
+      iam          = var.iam
+    },
+    var.schema == "public" ? {} : { schema = var.schema },
+    # The secret, not its value: rotating the password means replacing terraform_data.grants
+    var.password_secret_arn == null ? {} : { password_secret_arn = var.password_secret_arn },
+  )
   # How the script reaches the database. Not a trigger, so running from
   # elsewhere (another profile, or CI) doesn't re-run the grants
   config      = merge(local.role, { tunnel = var.tunnel, aws = var.aws })

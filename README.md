@@ -90,6 +90,8 @@ Inputs
 | `schema_owner` | `bool`         | `false` | Make this the role that owns the schema: `CREATE` on schema `public`, and no table grants                                            |
 | `owned_by`     | `string`       | `null`  | The schema role that owns the tables in `read` and `write`. The grants are made signed in as it, with IAM. Required when either is set |
 | `extensions`   | `list(string)` | `[]`    | Extensions created by the root user before anything else. Only allowed with `schema_owner`                                           |
+| `schema`       | `string`       | `"public"` | The schema whose tables `read` and `write` name, and that `"*"` means. For a schema other than `public`, the role also gets `USAGE` on it, granted by `owned_by` |
+| `password_secret_arn` | `string` | `null` | A Secrets Manager secret for the role's password, as JSON `{"username", "password"}`, for a client that can't sign in with IAM. The script reads it at run time, or generates a password and stores it when the secret has no value yet, and sets the role's password, so it never enters the state. Only with `iam = false` |
 | `iam`          | `bool`         | `true`  | Sign in with IAM: the role gets `rds_iam`, and the module creates the connect policy                                                 |
 
 Outputs
@@ -126,6 +128,40 @@ On create:
 
    A named table, or an `owned_by` role, that doesn't exist stops the apply
    with an error, before anything is changed.
+
+5. With `password_secret_arn`, reads the role's password from the secret, or,
+   when the secret has no value yet, generates one and stores it there as
+   `{"username", "password"}`, and sets it as root with `ALTER ROLE ...
+   PASSWORD`, sending only its SCRAM-SHA-256 verifier, so the password is never
+   in a statement the server could log. Neither appears in the `DEBUG` trace.
+   The secret's value is read on every run of these steps, so a password
+   changed in the secret is set by replacing `terraform_data.grants`
+   (`terraform apply -replace=...`).
+
+With `schema` set to another schema than `public`, the grants in step 4 are on
+that schema's tables, and `owned_by` grants `USAGE` on it too (the schema must
+exist). The role keeps `USAGE` on `public` from root, with no table grants
+there. A reporting role reading only a schema of views:
+
+```hcl
+resource "aws_secretsmanager_secret" "reporting" {
+  name = "app/reporting-db"
+}
+
+module "reporting_role" {
+  source              = "github.com/tfext/terraform-aws-rds-postgres-role?ref=<tag>"
+  name                = "reporting"
+  schema              = "reporting"
+  read                = ["*"]
+  iam                 = false
+  password_secret_arn = aws_secretsmanager_secret.reporting.arn
+  owned_by            = module.schema_role.name
+  database            = local.database
+}
+```
+
+The credentials in `aws` then also need `secretsmanager:GetSecretValue` and
+`secretsmanager:PutSecretValue` on the secret.
 
 Root's statements run in one transaction, and the owner's in another. Every
 step is idempotent, so a run that fails between them is completed by the next.

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Manage an RDS PostgreSQL role and its table/sequence privileges."""
 
+import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -13,7 +16,7 @@ import time
 
 
 DEBUG = os.getenv("DEBUG", "false").lower() in ("1", "true", "yes")
-SCHEMA = "public"
+PUBLIC = "public"
 
 DEFAULT_ACL_TYPES = {
     "r": "TABLES",
@@ -41,14 +44,18 @@ class Console:
         sys.exit(1)
 
 
-def run(args, check=True, input=None, env=None):
-    Console.trace("Running", *args)
+def run(args, check=True, input=None, env=None, quiet=False):
+    """Run a command. quiet keeps its arguments, input and output out of the DEBUG trace, for a
+    command that handles a password."""
+    if not quiet:
+        Console.trace("Running", *args)
 
     result = subprocess.run(args, capture_output=True, text=True, input=input, env=env)
     if check and result.returncode != 0:
         Console.error(f"{args[0]} error:\n{result.stderr}")
 
-    Console.trace(result.stdout)
+    if not quiet:
+        Console.trace(result.stdout)
 
     return result
 
@@ -164,8 +171,8 @@ class Tunnel:
 
 class Postgres:
     @staticmethod
-    def run(args, check=True, input=None, env=None):
-        return run(args, check=check, input=input, env=env)
+    def run(args, check=True, input=None, env=None, quiet=False):
+        return run(args, check=check, input=input, env=env, quiet=quiet)
 
     @staticmethod
     def root_credentials(aws_env, secret_arn):
@@ -219,15 +226,65 @@ class Postgres:
             yield Connections(
                 root=env(user, password),
                 signed_in_as=lambda role: env(role, Postgres.iam_token(aws_env, database, role)),
+                aws_env=aws_env,
             )
 
     @staticmethod
-    def psql(db, sql, single_transaction=False):
+    def psql(db, sql, single_transaction=False, quiet=False):
         args = ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"]
         if single_transaction:
             args.append("-1")
-        Console.trace(sql)
-        return Postgres.run(args + ["-f", "-"], input=sql, env=db)
+        if not quiet:
+            Console.trace(sql)
+        return Postgres.run(args + ["-f", "-"], input=sql, env=db, quiet=quiet)
+
+
+class Password:
+    """The role's password, kept in a Secrets Manager secret as {"username", "password"}: read at
+    run time, or generated and stored when the secret has no value yet, so it never enters the
+    Terraform state or the trace. PostgreSQL is given only its SCRAM-SHA-256 verifier, so the
+    password itself is never in a statement the server could log."""
+
+    ITERATIONS = 4096
+
+    @staticmethod
+    def read_or_create(aws_env, secret_arn, name):
+        result = Postgres.run([
+            "aws", "secretsmanager", "get-secret-value",
+            "--secret-id", secret_arn,
+            "--query", "SecretString",
+            "--output", "text",
+        ], check=False, env=aws_env, quiet=True)
+        if result.returncode == 0:
+            try:
+                return json.loads(result.stdout)["password"]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                Console.error(f"Secret {secret_arn} does not hold a JSON object with a password")
+        if "ResourceNotFoundException" not in result.stderr:
+            Console.error(f"aws error reading secret {secret_arn}:\n{result.stderr}")
+        password = secrets.token_urlsafe(32)
+        Postgres.run([
+            "aws", "secretsmanager", "put-secret-value", "--cli-input-json", "file:///dev/stdin",
+        ], input=json.dumps({
+            "SecretId": secret_arn,
+            "SecretString": json.dumps({"username": name, "password": password}),
+        }), env=aws_env, quiet=True)
+        Console.info(f"Stored a new password for '{name}' in {secret_arn}.")
+        return password
+
+    @staticmethod
+    def verifier(password):
+        """The SCRAM-SHA-256 verifier PostgreSQL stores for a password (RFC 7677)."""
+        salt = secrets.token_bytes(16)
+        salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, Password.ITERATIONS)
+        client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+        stored_key = hashlib.sha256(client_key).digest()
+        server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+
+        def b64(value):
+            return base64.b64encode(value).decode()
+
+        return f"SCRAM-SHA-256${Password.ITERATIONS}:{b64(salt)}${b64(stored_key)}:{b64(server_key)}"
 
 
 class Connections:
@@ -236,9 +293,10 @@ class Connections:
     can't be a member of the schema owner, since RDS makes any member of rds_iam, however
     indirect, sign in with IAM only."""
 
-    def __init__(self, root, signed_in_as):
+    def __init__(self, root, signed_in_as, aws_env):
         self.root = root
         self.signed_in_as = signed_in_as
+        self.aws_env = aws_env
 
 
 class Database:
@@ -276,20 +334,24 @@ class Database:
         return bool(Database.list(db, f"SELECT 1 FROM pg_roles WHERE rolname = {Database.ql(name)};"))
 
     @staticmethod
-    def missing_tables(db, tables):
+    def schema_exists(db, schema):
+        return bool(Database.list(db, f"SELECT 1 FROM pg_namespace WHERE nspname = {Database.ql(schema)};"))
+
+    @staticmethod
+    def missing_tables(db, schema, tables):
         if not tables:
             return []
         names = ", ".join(Database.ql(t) for t in tables)
         existing = set(Database.list(db, (
             f"SELECT c.relname FROM pg_class c"
             f" JOIN pg_namespace n ON c.relnamespace = n.oid"
-            f" WHERE n.nspname = {Database.ql(SCHEMA)} AND c.relname IN ({names})"
+            f" WHERE n.nspname = {Database.ql(schema)} AND c.relname IN ({names})"
             f" AND c.relkind IN ('r', 'p', 'v', 'm', 'f');"
         )))
         return [t for t in tables if t not in existing]
 
     @staticmethod
-    def table_oids(db, tables):
+    def table_oids(db, schema, tables):
         """name:oid of each of the tables that exists, by name. A table that's dropped and recreated
         gets a new oid, and loses the privileges granted on it."""
         if not tables:
@@ -298,20 +360,20 @@ class Database:
         return Database.list(db, (
             f"SELECT c.relname || ':' || c.oid FROM pg_class c"
             f" JOIN pg_namespace n ON c.relnamespace = n.oid"
-            f" WHERE n.nspname = {Database.ql(SCHEMA)} AND c.relname IN ({names})"
+            f" WHERE n.nspname = {Database.ql(schema)} AND c.relname IN ({names})"
             f" AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
             f" ORDER BY c.relname;"
         ))
 
     @staticmethod
-    def sequences_for_table(db, table):
+    def sequences_for_table(db, schema, table):
         sql = (
             f"SELECT s.relname FROM pg_class s"
             f" JOIN pg_depend d ON d.objid = s.oid"
             f" JOIN pg_class t ON d.refobjid = t.oid"
             f" JOIN pg_namespace n ON t.relnamespace = n.oid"
             f" WHERE s.relkind = 'S' AND t.relname = {Database.ql(table)}"
-            f" AND n.nspname = {Database.ql(SCHEMA)} AND d.deptype = 'a';"
+            f" AND n.nspname = {Database.ql(schema)} AND d.deptype = 'a';"
         )
         return Database.list(db, sql)
 
@@ -339,27 +401,35 @@ class Database:
         return statements
 
     @staticmethod
-    def revoke_all(db, name, owned_by):
-        """Statements removing the role's privileges on owned_by's tables and sequences. Run as owned_by."""
+    def revoke_all(db, name, owned_by, schema_name=PUBLIC):
+        """Statements removing the role's privileges on owned_by's tables and sequences in the
+        schema, and on the schema itself unless it's public, whose USAGE root grants. Run as
+        owned_by."""
         role = Database.qi(name)
-        schema = Database.qi(SCHEMA)
-        return Database.revoke_default_privileges(db, name, owned_by) + [
+        schema = Database.qi(schema_name)
+        statements = Database.revoke_default_privileges(db, name, owned_by) + [
             f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA {schema} FROM {role};",
             f"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {schema} FROM {role};",
         ]
+        if schema_name != PUBLIC:
+            statements.append(f"REVOKE ALL PRIVILEGES ON SCHEMA {schema} FROM {role};")
+        return statements
 
     @staticmethod
-    def grant_tables(db, name, read, write, owned_by, truncate=False):
-        """Statements replacing the role's privileges on owned_by's tables with its lists, with TRUNCATE
-        on the tables it writes when truncate is set. Run as owned_by."""
+    def grant_tables(db, name, read, write, owned_by, truncate=False, schema_name=PUBLIC):
+        """Statements replacing the role's privileges on owned_by's tables in the schema with its
+        lists, with TRUNCATE on the tables it writes when truncate is set, and USAGE on the schema
+        unless it's public. Run as owned_by."""
         role = Database.qi(name)
-        schema = Database.qi(SCHEMA)
+        schema = Database.qi(schema_name)
         writes = "SELECT, INSERT, UPDATE, DELETE" + (", TRUNCATE" if truncate else "")
 
         named_write = [t for t in write if t != "*"]
         named_read = [t for t in read if t != "*" and t not in named_write]
 
-        statements = Database.revoke_all(db, name, owned_by)
+        statements = Database.revoke_all(db, name, owned_by, schema_name)
+        if schema_name != PUBLIC:
+            statements.append(f"GRANT USAGE ON SCHEMA {schema} TO {role};")
 
         if "*" in write:
             owner = Database.qi(owned_by)
@@ -385,13 +455,18 @@ class Database:
         for table in named_write:
             t = f"{schema}.{Database.qi(table)}"
             statements.append(f"GRANT {writes} ON TABLE {t} TO {role};")
-            for seq in Database.sequences_for_table(db, table):
+            for seq in Database.sequences_for_table(db, schema_name, table):
                 statements.append(f"GRANT USAGE, SELECT ON SEQUENCE {schema}.{Database.qi(seq)} TO {role};")
 
         return statements
 
 
 class Actions:
+    @staticmethod
+    def schema(config):
+        """The schema whose tables read and write name."""
+        return config.get("schema") or PUBLIC
+
     @staticmethod
     def check(config, root):
         """Stop before anything is changed if the role's grants can't be made."""
@@ -400,9 +475,12 @@ class Actions:
             return
         if not Database.role_exists(root, owned_by):
             Console.error(f"owned_by role '{owned_by}' does not exist")
-        missing = Database.missing_tables(root, [t for t in read + write if t != "*"])
+        schema = Actions.schema(config)
+        if not Database.schema_exists(root, schema):
+            Console.error(f"Schema {schema} not found")
+        missing = Database.missing_tables(root, schema, [t for t in read + write if t != "*"])
         if missing:
-            Console.error(f"Tables not found in schema {SCHEMA}: {', '.join(missing)}")
+            Console.error(f"Tables not found in schema {schema}: {', '.join(missing)}")
 
     @staticmethod
     def create(config, connections):
@@ -424,7 +502,7 @@ class Actions:
             statements.append(f"REVOKE rds_iam FROM {role};")
 
         if config.get("schema_owner", False):
-            statements.append(f"GRANT CREATE, USAGE ON SCHEMA {Database.qi(SCHEMA)} TO {role};")
+            statements.append(f"GRANT CREATE, USAGE ON SCHEMA {Database.qi(PUBLIC)} TO {role};")
             # Root must not be a member: RDS would make it sign in with IAM only
             if Database.is_member(root, "CURRENT_USER", name):
                 statements.append(f"REVOKE {role} FROM CURRENT_USER;")
@@ -432,14 +510,19 @@ class Actions:
         else:
             Database.exec(root, statements + [
                 f"GRANT CONNECT, TEMP ON DATABASE {Database.qi(config['database']['name'])} TO {role};",
-                f"GRANT USAGE ON SCHEMA {Database.qi(SCHEMA)} TO {role};",
+                f"GRANT USAGE ON SCHEMA {Database.qi(PUBLIC)} TO {role};",
             ])
             read, write, owned_by = config.get("read", []), config.get("write", []), config.get("owned_by")
             if read or write:
                 owner = connections.signed_in_as(owned_by)
                 # A role created by this run has no privileges yet, so the revokes find nothing to remove
                 Database.exec(owner, Database.grant_tables(owner, name, read, write, owned_by,
-                                                           config.get("truncate", False)))
+                                                           config.get("truncate", False), Actions.schema(config)))
+
+        if config.get("password_secret_arn"):
+            password = Password.read_or_create(connections.aws_env, config["password_secret_arn"], name)
+            Postgres.psql(root, f"ALTER ROLE {role} PASSWORD {Database.ql(Password.verifier(password))};\n",
+                          quiet=True)
 
         Console.info(f"Created role '{name}'.")
 
@@ -448,7 +531,7 @@ class Actions:
         """A hash of the role's named tables' oids, which changes when one of them is dropped and
         recreated, or created. Read-only."""
         tables = sorted({t for t in config.get("read", []) + config.get("write", []) if t != "*"})
-        oids = Database.table_oids(connections.root, tables)
+        oids = Database.table_oids(connections.root, Actions.schema(config), tables)
         return hashlib.sha256("\n".join(oids).encode()).hexdigest()
 
     @staticmethod
@@ -463,11 +546,11 @@ class Actions:
         owned_by = config.get("owned_by")
         if owned_by and Database.role_exists(root, owned_by):
             owner = connections.signed_in_as(owned_by)
-            Database.exec(owner, Database.revoke_all(owner, name, owned_by))
+            Database.exec(owner, Database.revoke_all(owner, name, owned_by, Actions.schema(config)))
 
         role = Database.qi(name)
         Database.exec(root, [
-            f"REVOKE ALL PRIVILEGES ON SCHEMA {Database.qi(SCHEMA)} FROM {role};",
+            f"REVOKE ALL PRIVILEGES ON SCHEMA {Database.qi(PUBLIC)} FROM {role};",
             f"REVOKE ALL PRIVILEGES ON DATABASE {Database.qi(config['database']['name'])} FROM {role};",
             f"DROP ROLE {role};",
         ])
