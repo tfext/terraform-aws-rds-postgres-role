@@ -11,6 +11,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import tempfile
 import sys
 import time
 
@@ -278,13 +279,21 @@ class Password:
 
     @staticmethod
     def store(aws_env, secret_arn, name, password):
-        """Write {"username", "password"} as the secret's new value, passed on stdin."""
-        Postgres.run([
-            "aws", "secretsmanager", "put-secret-value", "--cli-input-json", "file:///dev/stdin",
-        ], input=json.dumps({
+        """Write {"username", "password"} as the secret's new value. The CLI can't read
+        --cli-input-json from a pipe, so it goes in a file only this user can read, in a private
+        directory removed straight after, never on the command line."""
+        body = json.dumps({
             "SecretId": secret_arn,
             "SecretString": json.dumps({"username": name, "password": password}),
-        }), env=aws_env, quiet=True)
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "put-secret-value.json")
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w") as file:
+                file.write(body)
+            Postgres.run([
+                "aws", "secretsmanager", "put-secret-value", "--cli-input-json", f"file://{path}",
+            ], env=aws_env, quiet=True)
 
     @staticmethod
     def verifier(password):
