@@ -32,11 +32,16 @@ locals {
 # privileges and drops it, using the script and configuration saved by the
 # last apply.
 resource "terraform_data" "role" {
-  triggers_replace = {
-    name     = var.name
-    database = var.database.identifier
-    db_name  = var.database.name
-  }
+  # A role moved to another schema is dropped and created again, so it keeps no privileges in the
+  # schema it left. schema is a key only when set, so a role in public keeps its trigger
+  triggers_replace = merge(
+    {
+      name     = var.name
+      database = var.database.identifier
+      db_name  = var.database.name
+    },
+    var.schema == "public" ? {} : { schema = var.schema },
+  )
 
   input = {
     script = file(local.script_path)

@@ -136,11 +136,17 @@ On create:
    in a statement the server could log. Neither appears in the `DEBUG` trace.
    The secret's value is read on every run of these steps, so a password
    changed in the secret is set by replacing `terraform_data.grants`
-   (`terraform apply -replace=...`).
+   (`terraform apply -replace=...`). A secret whose `username` isn't the
+   role's is rewritten with the same password. The secret is read in its own
+   ARN's region. With `iam = false` and no `password_secret_arn` (removed, or
+   never set), the role's password is cleared (`PASSWORD NULL`).
 
 With `schema` set to another schema than `public`, the grants in step 4 are on
-that schema's tables, and `owned_by` grants `USAGE` on it too (the schema must
-exist). The role keeps `USAGE` on `public` from root, with no table grants
+that schema's tables, and `owned_by` grants `USAGE` on it too. The schema must
+exist and `owned_by` must own it or hold `USAGE` on it with the grant option,
+or the apply stops before changing anything. Changing `schema` to another
+schema replaces the role (dropped and created again), so it keeps nothing in
+the schema it left. The role keeps `USAGE` on `public` from root, with no table grants
 there. A reporting role reading only a schema of views:
 
 ```hcl

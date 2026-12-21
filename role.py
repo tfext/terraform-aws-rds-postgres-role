@@ -249,6 +249,10 @@ class Password:
 
     @staticmethod
     def read_or_create(aws_env, secret_arn, name):
+        """The role's password from the secret, which may be in another region than the database:
+        its own ARN's. A secret whose username isn't the role's is rewritten with the same
+        password, so a client reading it signs in as the role."""
+        aws_env = dict(aws_env, AWS_REGION=secret_arn.split(":")[3])
         result = Postgres.run([
             "aws", "secretsmanager", "get-secret-value",
             "--secret-id", secret_arn,
@@ -257,20 +261,30 @@ class Password:
         ], check=False, env=aws_env, quiet=True)
         if result.returncode == 0:
             try:
-                return json.loads(result.stdout)["password"]
+                secret = json.loads(result.stdout)
+                password = secret["password"]
             except (json.JSONDecodeError, KeyError, TypeError):
                 Console.error(f"Secret {secret_arn} does not hold a JSON object with a password")
+            if secret.get("username") != name:
+                Password.store(aws_env, secret_arn, name, password)
+                Console.info(f"Set the username in {secret_arn} to '{name}'.")
+            return password
         if "ResourceNotFoundException" not in result.stderr:
             Console.error(f"aws error reading secret {secret_arn}:\n{result.stderr}")
         password = secrets.token_urlsafe(32)
+        Password.store(aws_env, secret_arn, name, password)
+        Console.info(f"Stored a new password for '{name}' in {secret_arn}.")
+        return password
+
+    @staticmethod
+    def store(aws_env, secret_arn, name, password):
+        """Write {"username", "password"} as the secret's new value, passed on stdin."""
         Postgres.run([
             "aws", "secretsmanager", "put-secret-value", "--cli-input-json", "file:///dev/stdin",
         ], input=json.dumps({
             "SecretId": secret_arn,
             "SecretString": json.dumps({"username": name, "password": password}),
         }), env=aws_env, quiet=True)
-        Console.info(f"Stored a new password for '{name}' in {secret_arn}.")
-        return password
 
     @staticmethod
     def verifier(password):
@@ -336,6 +350,15 @@ class Database:
     @staticmethod
     def schema_exists(db, schema):
         return bool(Database.list(db, f"SELECT 1 FROM pg_namespace WHERE nspname = {Database.ql(schema)};"))
+
+    @staticmethod
+    def can_grant_usage(db, role, schema):
+        """Whether the role owns the schema, or holds USAGE on it with the grant option."""
+        return Database.list(db, (
+            f"SELECT n.nspowner = r.oid OR has_schema_privilege(r.oid, n.oid, 'USAGE WITH GRANT OPTION')"
+            f" FROM pg_namespace n, pg_roles r"
+            f" WHERE n.nspname = {Database.ql(schema)} AND r.rolname = {Database.ql(role)};"
+        )) == ["t"]
 
     @staticmethod
     def missing_tables(db, schema, tables):
@@ -478,6 +501,8 @@ class Actions:
         schema = Actions.schema(config)
         if not Database.schema_exists(root, schema):
             Console.error(f"Schema {schema} not found")
+        if schema != PUBLIC and not Database.can_grant_usage(root, owned_by, schema):
+            Console.error(f"owned_by role '{owned_by}' neither owns schema {schema} nor may grant USAGE on it")
         missing = Database.missing_tables(root, schema, [t for t in read + write if t != "*"])
         if missing:
             Console.error(f"Tables not found in schema {schema}: {', '.join(missing)}")
@@ -523,6 +548,9 @@ class Actions:
             password = Password.read_or_create(connections.aws_env, config["password_secret_arn"], name)
             Postgres.psql(root, f"ALTER ROLE {role} PASSWORD {Database.ql(Password.verifier(password))};\n",
                           quiet=True)
+        elif not config.get("iam", True):
+            # No secret: a password set from one before, which nothing manages now, stops working
+            Database.exec(root, [f"ALTER ROLE {role} PASSWORD NULL;"])
 
         Console.info(f"Created role '{name}'.")
 
